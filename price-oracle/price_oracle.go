@@ -6,6 +6,8 @@ import (
 	"math/big"
 	"net"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/0xPolygon/polygon-edge/blockchain"
@@ -27,9 +29,8 @@ import (
 
 var (
 	// hasExecutedForDay mapping will indicate when there is no need to vote for a given day
-	hasExecutedForDay   = make(map[uint64]bool)
-	calculatedDayNumber = make(map[uint64]uint64)
-	priceVotedEventABI  = contractsapi.PriceOracle.Abi.Events["PriceVoted"]
+	hasExecutedForDay  = make(map[uint64]bool)
+	priceVotedEventABI = contractsapi.PriceOracle.Abi.Events["PriceVoted"]
 )
 
 // emit PriceVoted(_price, msg.sender, day);
@@ -69,7 +70,27 @@ type PriceOracle struct {
 	account   *wallet.Account
 	priceFeed PriceFeed
 	txRelayer txrelayer.TxRelayer
+
+	// voting is set while a vote is being executed in the background
+	voting atomic.Bool
+	// lock protects hasExecutedForDay and the fields below
+	lock sync.Mutex
+	// nextAttempt is the earliest time of the next vote after a failed one
+	nextAttempt time.Time
+	// failedVotes counts the failed vote transactions for failedVotesDay
+	failedVotes    int
+	failedVotesDay uint64
 }
+
+const (
+	// retryDelay is the pause after a failed vote. Without it a vote that cannot succeed is sent every block
+	retryDelay = 5 * time.Minute
+	// maxFailedVotes limits the gas spent on failing vote transactions per day
+	maxFailedVotes = 3
+)
+
+// errVoteFailed marks failures that happened after the price was fetched, so they may have cost gas
+var errVoteFailed = errors.New("vote: failed")
 
 func NewPriceOracle(
 	logger hclog.Logger,
@@ -81,11 +102,6 @@ func NewPriceOracle(
 	secretsManagerConfig *secrets.SecretsManagerConfig,
 	forks *chain.Forks,
 ) (*PriceOracle, error) {
-	priceFeed, err := NewPriceFeed(secretsManagerConfig, forks)
-	if err != nil {
-		return nil, err
-	}
-
 	polybftConsensus, ok := consensus.(polybftBackend)
 	if !ok {
 		return nil, fmt.Errorf("consensus must be hydragon")
@@ -104,10 +120,26 @@ func NewPriceOracle(
 		return nil, err
 	}
 
+	stateProvider := NewPriceOracleStateProvider(blockchainBackend)
+
+	lastPrice := func(header *types.Header) (*big.Int, uint64, error) {
+		state, err := stateProvider.GetPriceOracleState(header, account)
+		if err != nil {
+			return nil, 0, err
+		}
+
+		return state.lastPrice(calcDayNumber(header.Timestamp))
+	}
+
+	priceFeed, err := NewPriceFeed(secretsManagerConfig, forks, lastPrice)
+	if err != nil {
+		return nil, err
+	}
+
 	return &PriceOracle{
 		logger:         logger.Named("price-oracle"),
 		blockchain:     blockchainBackend,
-		stateProvider:  NewPriceOracleStateProvider(blockchainBackend),
+		stateProvider:  stateProvider,
 		priceFeed:      priceFeed,
 		polybftBackend: polybftConsensus,
 		txRelayer:      txRelayer,
@@ -170,14 +202,67 @@ func (p *PriceOracle) handleEvent(ev *blockchain.Event) {
 	}
 
 	if should {
-		if err := p.executeVote(block); err != nil {
-			p.logger.Error("failed to execute vote", "err", err)
+		p.startVote(block)
+	}
+}
+
+// startVote executes the vote in the background. The events are delivered while blocks are being
+// written, so waiting here for a price or a receipt would stop the node from importing blocks.
+func (p *PriceOracle) startVote(header *types.Header) {
+	if !p.voting.CompareAndSwap(false, true) {
+		return
+	}
+
+	go func() {
+		defer p.voting.Store(false)
+
+		if err := p.executeVote(header); err != nil {
+			p.logger.Error("failed to execute vote", "err", err, "retry in", retryDelay)
+			p.registerFailure(calcDayNumber(header.Timestamp), err)
 
 			return
 		}
 
 		p.logger.Info("vote executed successfully")
+	}()
+}
+
+func (p *PriceOracle) registerFailure(day uint64, err error) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+
+	p.nextAttempt = timeNow().Add(retryDelay)
+
+	if errors.Is(err, errVoteFailed) {
+		if p.failedVotesDay != day {
+			p.failedVotesDay, p.failedVotes = day, 0
+		}
+
+		p.failedVotes++
 	}
+}
+
+// canAttempt checks if a new vote may be started after the previous failures
+func (p *PriceOracle) canAttempt(day uint64) bool {
+	if p.voting.Load() {
+		return false
+	}
+
+	p.lock.Lock()
+	defer p.lock.Unlock()
+
+	if p.failedVotesDay == day && p.failedVotes >= maxFailedVotes {
+		return false
+	}
+
+	return !timeNow().Before(p.nextAttempt)
+}
+
+func (p *PriceOracle) markExecuted(day uint64) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+
+	hasExecutedForDay[day] = true
 }
 
 // shouldExecuteVote verifies that the validator should vote
@@ -190,7 +275,7 @@ func (p *PriceOracle) shouldExecuteVote(header *types.Header) (bool, error) {
 	}
 
 	// check if there is a need to execute the vote
-	if p.hasExecutedForDay(header) {
+	if p.hasExecutedForDay(header) || !p.canAttempt(calcDayNumber(header.Timestamp)) {
 		return false, nil
 	}
 
@@ -212,7 +297,7 @@ func (p *PriceOracle) shouldExecuteVote(header *types.Header) (bool, error) {
 		p.logger.Debug("should not vote", "reason", falseReason)
 
 		if falseReason == "PRICE_ALREADY_SET" {
-			hasExecutedForDay[dayNumber] = true
+			p.markExecuted(dayNumber)
 		}
 
 		return false, nil
@@ -246,6 +331,9 @@ func (p *PriceOracle) blockMustBeProcessed(ev *blockchain.Event) bool {
 }
 
 func (p *PriceOracle) hasExecutedForDay(header *types.Header) bool {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+
 	return hasExecutedForDay[calcDayNumber(header.Timestamp)]
 }
 
@@ -258,10 +346,10 @@ func (p *PriceOracle) executeVote(header *types.Header) error {
 
 	err = p.vote(price)
 	if err != nil {
-		return fmt.Errorf("vote: failed %w", err)
+		return fmt.Errorf("%w %w", errVoteFailed, err)
 	}
 
-	hasExecutedForDay[calcDayNumber(header.Timestamp)] = true
+	p.markExecuted(calcDayNumber(header.Timestamp))
 
 	return nil
 }
@@ -317,10 +405,10 @@ func (p *PriceOracle) vote(price *big.Int) error {
 	}
 
 	p.logger.Info(
-		"[VOTE INFO] Validator address: %s, voted price: %s, day: %d",
-		result.validatorAddress,
-		result.price,
-		result.day,
+		"[VOTE INFO]",
+		"validator", result.validatorAddress,
+		"price", result.price,
+		"day", result.day,
 	)
 
 	return nil
@@ -348,15 +436,7 @@ func isBlockOlderThan(header *types.Header, minutes int64) bool {
 }
 
 func calcDayNumber(timestamp uint64) uint64 {
-	if calculatedDayNumber[timestamp] != 0 {
-		return calculatedDayNumber[timestamp]
-	}
-
-	// Calculate the current day number
-	dayNumber := timestamp / secondsInADay
-	calculatedDayNumber[timestamp] = dayNumber
-
-	return dayNumber
+	return timestamp / secondsInADay
 }
 
 func getVoteTxRelayer(rpcEndpoint string) (txrelayer.TxRelayer, error) {

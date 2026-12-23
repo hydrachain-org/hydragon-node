@@ -2,6 +2,7 @@ package priceoracle
 
 import (
 	"fmt"
+	"math/big"
 
 	"github.com/0xPolygon/polygon-edge/consensus/polybft"
 	"github.com/0xPolygon/polygon-edge/consensus/polybft/contractsapi"
@@ -18,11 +19,17 @@ type PriceOracleState interface {
 	shouldVote(
 		dayNumber uint64,
 	) (shouldVote bool, falseReason string, err error)
+	// lastPrice returns the last accepted price and its age in days compared to the given day
+	lastPrice(dayNumber uint64) (price *big.Int, ageDays uint64, err error)
 }
+
+// maxPriceAgeDays limits how far back the day of the last accepted price is searched
+const maxPriceAgeDays = 30
 
 type priceOracleState struct {
 	polybft.SystemState
-	priceOracleContract *contract.Contract
+	priceOracleContract   *contract.Contract
+	aprCalculatorContract *contract.Contract
 }
 
 func newPriceOracleState(
@@ -31,7 +38,7 @@ func newPriceOracleState(
 	provider contract.Provider,
 	validatorAccount *wallet.Account,
 ) PriceOracleState {
-	s := &priceOracleState{systemState, nil}
+	s := &priceOracleState{SystemState: systemState}
 
 	s.priceOracleContract = contract.NewContract(
 		ethgo.Address(priceOracleAddr),
@@ -39,7 +46,46 @@ func newPriceOracleState(
 		contract.WithSender(validatorAccount.Ecdsa),
 	)
 
+	s.aprCalculatorContract = contract.NewContract(
+		ethgo.Address(contracts.APRCalculatorContract),
+		contractsapi.APRCalculator.Abi, contract.WithProvider(provider),
+	)
+
 	return s
+}
+
+func (p priceOracleState) lastPrice(dayNumber uint64) (*big.Int, uint64, error) {
+	price, err := callUint(p.aprCalculatorContract, "latestDailyPrice")
+	if err != nil {
+		return nil, 0, err
+	}
+
+	for age := uint64(1); age < maxPriceAgeDays && age <= dayNumber; age++ {
+		dayPrice, err := callUint(p.priceOracleContract, "pricePerDay", new(big.Int).SetUint64(dayNumber-age))
+		if err != nil {
+			return nil, 0, err
+		}
+
+		if dayPrice.Sign() > 0 {
+			return price, age, nil
+		}
+	}
+
+	return price, maxPriceAgeDays, nil
+}
+
+func callUint(c *contract.Contract, method string, args ...interface{}) (*big.Int, error) {
+	rawOutput, err := c.Call(method, ethgo.Latest, args...)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", method, err)
+	}
+
+	value, ok := rawOutput["0"].(*big.Int)
+	if !ok {
+		return nil, fmt.Errorf("failed to decode %s result", method)
+	}
+
+	return value, nil
 }
 
 func (p priceOracleState) shouldVote(

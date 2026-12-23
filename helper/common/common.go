@@ -448,6 +448,11 @@ func FetchData(req *http.Request) ([]byte, error) {
 	// Close the request when finish, too
 	defer res.Body.Close()
 
+	// an error page or a rate limit answer is not data
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected HTTP status %d", res.StatusCode)
+	}
+
 	data, err := io.ReadAll(res.Body)
 	if err != nil {
 		return nil, err

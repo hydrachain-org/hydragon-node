@@ -152,6 +152,12 @@ type MockState struct {
 	mock.Mock
 }
 
+func (m *MockState) lastPrice(dayNumber uint64) (*big.Int, uint64, error) {
+	args := m.Called(dayNumber)
+
+	return args.Get(0).(*big.Int), args.Get(1).(uint64), args.Error(2) //nolint:forcetypeassert
+}
+
 func (m *MockState) shouldVote(dayNumber uint64) (bool, string, error) {
 	args := m.Called(dayNumber)
 
