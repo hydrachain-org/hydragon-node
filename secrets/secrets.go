@@ -38,8 +38,10 @@ const (
 	// CoinGeckoAPIKey is the API key for the coingecko endpoints
 	CoinGeckoAPIKey = "coingecko-api-key" //nolint:gosec
 
-	// BaseRPCURLs is an optional comma separated list of Base RPC endpoints used to read the
-	// fallback HYDRA price. "off" disables the fallback.
+	// BaseRPCURLs enables the optional fallback for the HYDRA price, which is read from a Uniswap pool
+	// on Base: "on" uses the default public endpoints, a comma separated list uses the given ones.
+	// The fallback is disabled when the value is missing or "off". It must be enabled only when the
+	// validators agree on it, because votes from different sources may not match.
 	BaseRPCURLs = "base-rpc-urls"
 )
 

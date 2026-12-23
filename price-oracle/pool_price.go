@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Fallback price source: the Uniswap v4 HYDRA/USDC pool on Base.
@@ -45,6 +46,10 @@ const (
 	callTimeout     = 8 * time.Second
 	callAttempts    = 3
 	maxResponseSize = 1 << 20
+
+	maxErrorLength = 200
+	// shorter parts of a URL are not API keys
+	minHiddenLength = 6
 )
 
 var defaultBaseRPCs = []string{
@@ -111,7 +116,7 @@ func (p *poolPriceFeed) priceFrom(endpoint string, dayStart uint64) (*big.Int, e
 
 	price, err := c.medianPrice(dayStart)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", endpointHost(endpoint), err)
+		return nil, fmt.Errorf("%s: %s", endpointHost(endpoint), safeErrorText(endpoint, err))
 	}
 
 	return price, nil
@@ -125,6 +130,48 @@ func endpointHost(endpoint string) string {
 	}
 
 	return parsed.Host
+}
+
+// safeErrorText returns a short error text without the parts of the URL that may be an API key.
+// The text can come from the endpoint, so it is not trusted.
+func safeErrorText(endpoint string, err error) string {
+	parsed, parseErr := url.Parse(endpoint)
+	if parseErr != nil {
+		return "invalid URL"
+	}
+
+	parts := append(strings.Split(parsed.Path, "/"), strings.Split(parsed.EscapedPath(), "/")...)
+
+	for _, values := range parsed.Query() {
+		parts = append(parts, values...)
+	}
+
+	if parsed.User != nil {
+		password, _ := parsed.User.Password()
+		parts = append(parts, parsed.User.Username(), password)
+	}
+
+	text := err.Error()
+
+	for _, part := range parts {
+		if len(part) >= minHiddenLength {
+			text = strings.ReplaceAll(text, part, "<hidden>")
+		}
+	}
+
+	text = strings.Map(func(r rune) rune {
+		if !unicode.IsPrint(r) {
+			return ' '
+		}
+
+		return r
+	}, text)
+
+	if runes := []rune(text); len(runes) > maxErrorLength {
+		text = string(runes[:maxErrorLength]) + "..."
+	}
+
+	return text
 }
 
 type baseBlock struct {

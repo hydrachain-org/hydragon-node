@@ -25,6 +25,9 @@ const (
 )
 
 var (
+	// ErrReceiptTimeout means that the transaction was sent, but its receipt did not arrive in time
+	ErrReceiptTimeout = errors.New("timeout while waiting for transaction")
+
 	errNoAccounts     = errors.New("no accounts registered")
 	errMethodNotFound = errors.New("method not found")
 
@@ -274,7 +277,7 @@ func (t *TxRelayerImpl) waitForReceipt(hash ethgo.Hash) (*ethgo.Receipt, error) 
 		time.Sleep(t.receiptTimeout)
 	}
 
-	return nil, fmt.Errorf("timeout while waiting for transaction %s to be processed", hash)
+	return nil, fmt.Errorf("%w %s to be processed", ErrReceiptTimeout, hash)
 }
 
 // ConvertTxnToCallMsg converts txn instance to call message

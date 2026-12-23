@@ -85,8 +85,10 @@ type PriceOracle struct {
 const (
 	// retryDelay is the pause after a failed vote. Without it a vote that cannot succeed is sent every block
 	retryDelay = 5 * time.Minute
-	// maxFailedVotes limits the gas spent on failing vote transactions per day
+	// maxFailedVotes limits the vote transactions per day that were sent, but did not succeed
 	maxFailedVotes = 3
+	// voteStuckAfter is the time after which a running vote is reported
+	voteStuckAfter = 15 * time.Minute
 )
 
 var (
@@ -124,19 +126,20 @@ func NewPriceOracle(
 		return nil, err
 	}
 
+	logger = logger.Named("price-oracle")
 	stateProvider := NewPriceOracleStateProvider(blockchainBackend)
 
 	headState := func() (PriceOracleState, error) {
 		return stateProvider.GetPriceOracleState(blockchainBackend.CurrentHeader(), account)
 	}
 
-	priceFeed, err := NewPriceFeed(secretsManagerConfig, forks, headState)
+	priceFeed, err := NewPriceFeed(logger, secretsManagerConfig, forks, headState)
 	if err != nil {
 		return nil, err
 	}
 
 	return &PriceOracle{
-		logger:         logger.Named("price-oracle"),
+		logger:         logger,
 		blockchain:     blockchainBackend,
 		stateProvider:  stateProvider,
 		priceFeed:      priceFeed,
@@ -215,7 +218,12 @@ func (p *PriceOracle) startVote(header *types.Header) {
 	go func() {
 		defer p.voting.Store(false)
 
-		err := p.executeVote(header)
+		stuck := time.AfterFunc(voteStuckAfter, func() {
+			p.logger.Error("the vote is still running, check the local JSON-RPC", "after", voteStuckAfter)
+		})
+		defer stuck.Stop()
+
+		err := p.safeExecuteVote(header)
 		if errors.Is(err, errVoteNotNeeded) {
 			p.logger.Info("vote skipped", "reason", err)
 
@@ -233,13 +241,26 @@ func (p *PriceOracle) startVote(header *types.Header) {
 	}()
 }
 
+// safeExecuteVote turns a panic into an error: reading the state panics if the storage is closed,
+// which can happen when the node is stopped during a vote
+func (p *PriceOracle) safeExecuteVote(header *types.Header) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic during the vote: %v", r)
+		}
+	}()
+
+	return p.executeVote(header)
+}
+
 func (p *PriceOracle) registerFailure(day uint64, err error) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
 	p.nextAttempt = timeNow().Add(retryDelay)
 
-	if errors.Is(err, errVoteReverted) {
+	// a transaction without a receipt may still be included later
+	if errors.Is(err, errVoteReverted) || errors.Is(err, txrelayer.ErrReceiptTimeout) {
 		if p.failedVotesDay != day {
 			p.failedVotesDay, p.failedVotes = day, 0
 		}

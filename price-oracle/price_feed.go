@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/0xPolygon/polygon-edge/helper/common"
 	"github.com/0xPolygon/polygon-edge/secrets"
 	"github.com/0xPolygon/polygon-edge/types"
+	"github.com/hashicorp/go-hclog"
 )
 
 type PriceFeed interface {
@@ -49,6 +51,7 @@ const (
 	// A smaller share is ignored, so that one small validator cannot stop the fallback for all.
 	conflictPowerPercent = 10
 
+	baseRPCURLsEnable  = "on"
 	baseRPCURLsDisable = "off"
 )
 
@@ -75,6 +78,7 @@ type priceFeed struct {
 }
 
 func NewPriceFeed(
+	logger hclog.Logger,
 	secretsManagerConfig *secrets.SecretsManagerConfig,
 	forks *chain.Forks,
 	state stateFn,
@@ -86,49 +90,69 @@ func NewPriceFeed(
 
 	feed := &priceFeed{coinGeckoAPIKey: apiKey, forks: forks, state: state}
 
-	endpoints := defaultBaseRPCs
-
-	if raw, exists := secretsManagerConfig.Extra[secrets.BaseRPCURLs]; exists {
-		urls, ok := raw.(string)
-		if !ok {
-			return nil, errors.New(secrets.BaseRPCURLs + " is not a string")
-		}
-
-		endpoints = parseEndpoints(urls)
+	// the fallback is optional: a mistake in its configuration must not stop a validator
+	endpoints, err := fallbackEndpoints(secretsManagerConfig.Extra[secrets.BaseRPCURLs])
+	if err != nil {
+		logger.Error("the price fallback is disabled, invalid "+secrets.BaseRPCURLs, "err", err)
 	}
 
 	if len(endpoints) > 0 {
-		if len(endpoints) < poolQuorum {
-			return nil, fmt.Errorf("%s needs at least %d endpoints", secrets.BaseRPCURLs, poolQuorum)
-		}
-
 		feed.fallback = newPoolPriceFeed(endpoints)
+
+		logger.Info("the price fallback is enabled", "endpoints", len(endpoints))
 	}
 
 	return feed, nil
 }
 
-// parseEndpoints splits a comma separated list and drops duplicates, so one endpoint cannot confirm itself
-func parseEndpoints(urls string) []string {
+// fallbackEndpoints returns the endpoints for the fallback, or none if it is disabled.
+// The errors do not contain the URLs, because they may include API keys.
+func fallbackEndpoints(config interface{}) ([]string, error) {
+	if config == nil {
+		return nil, nil
+	}
+
+	list, ok := config.(string)
+	if !ok {
+		return nil, errors.New("the value is not a string")
+	}
+
+	switch strings.ToLower(strings.TrimSpace(list)) {
+	case "", baseRPCURLsDisable:
+		return nil, nil
+	case baseRPCURLsEnable:
+		return defaultBaseRPCs, nil
+	}
+
 	var (
 		endpoints []string
 		seen      = make(map[string]bool)
 	)
 
-	if strings.TrimSpace(urls) == baseRPCURLsDisable {
-		return nil
-	}
+	for i, raw := range strings.Split(list, ",") {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
 
-	for _, url := range strings.Split(urls, ",") {
-		url = strings.TrimSpace(url)
-		if url != "" && !seen[url] {
-			seen[url] = true
+		parsed, err := url.Parse(raw)
+		if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "https" && parsed.Scheme != "http") {
+			return nil, fmt.Errorf("entry %d is not a valid URL", i+1)
+		}
 
-			endpoints = append(endpoints, url)
+		// two URLs of one provider cannot confirm each other
+		if host := strings.ToLower(parsed.Hostname()); !seen[host] {
+			seen[host] = true
+
+			endpoints = append(endpoints, raw)
 		}
 	}
 
-	return endpoints
+	if len(endpoints) < poolQuorum {
+		return nil, fmt.Errorf("at least %d different providers are needed", poolQuorum)
+	}
+
+	return endpoints, nil
 }
 
 func (p *priceFeed) GetPrice(header *types.Header) (*big.Int, error) {

@@ -1,6 +1,7 @@
 package priceoracle
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -29,6 +30,7 @@ import (
 	"github.com/0xPolygon/polygon-edge/consensus/polybft/validator"
 	"github.com/0xPolygon/polygon-edge/contracts"
 	"github.com/0xPolygon/polygon-edge/secrets"
+	"github.com/0xPolygon/polygon-edge/txrelayer"
 	"github.com/0xPolygon/polygon-edge/types"
 )
 
@@ -326,36 +328,57 @@ func TestGetPrice(t *testing.T) {
 }
 
 func TestNewPriceFeed_Endpoints(t *testing.T) {
-	create := func(urls interface{}) (*priceFeed, error) {
-		extra := map[string]interface{}{secrets.CoinGeckoAPIKey: "key"}
-		if urls != nil {
-			extra[secrets.BaseRPCURLs] = urls
-		}
+	const key = "SECRETKEY123"
 
-		feed, err := NewPriceFeed(&secrets.SecretsManagerConfig{Extra: extra}, &chain.Forks{}, nil)
-		if err != nil {
-			return nil, err
-		}
-
-		return feed.(*priceFeed), nil //nolint:forcetypeassert
+	tests := []struct {
+		name      string
+		config    interface{}
+		endpoints []string
+		logs      string
+	}{
+		{name: "disabled by default"},
+		{name: "empty", config: " "},
+		{name: "off", config: "off"},
+		{name: "off in capitals", config: " OFF "},
+		{name: "on", config: "On", endpoints: defaultBaseRPCs, logs: "enabled"},
+		{name: "list", config: " http://a, https://b/x ,http://a", endpoints: []string{"http://a", "https://b/x"}, logs: "enabled"},
+		{name: "one endpoint", config: "http://a,http://a", logs: "different providers"},
+		{name: "one provider twice", config: "https://a/v2/" + key + ",https://A:443/v2/other", logs: "different providers"},
+		{name: "not a string", config: 5, logs: "not a string"},
+		{name: "bad escape", config: "https://b,https://a/v2/" + key + "%zz", logs: "entry 2 is not a valid URL"},
+		{name: "bad port", config: "https://a:x/" + key + ",https://b", logs: "entry 1 is not a valid URL"},
+		{name: "no scheme", config: "a/" + key + ",https://b", logs: "entry 1 is not a valid URL"},
+		{name: "other scheme", config: "wss://a/" + key + ",https://b", logs: "entry 1 is not a valid URL"},
 	}
 
-	feed, err := create(nil)
-	require.NoError(t, err)
-	require.Equal(t, defaultBaseRPCs, feed.fallback.(*poolPriceFeed).endpoints) //nolint:forcetypeassert
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			extra := map[string]interface{}{secrets.CoinGeckoAPIKey: "key"}
+			if tt.config != nil {
+				extra[secrets.BaseRPCURLs] = tt.config
+			}
 
-	feed, err = create("off")
-	require.NoError(t, err)
-	require.Nil(t, feed.fallback)
+			var logs bytes.Buffer
 
-	feed, err = create(" http://a, http://b ,http://a")
-	require.NoError(t, err)
-	require.Equal(t, []string{"http://a", "http://b"}, feed.fallback.(*poolPriceFeed).endpoints) //nolint:forcetypeassert
+			feed, err := NewPriceFeed(hclog.New(&hclog.LoggerOptions{Output: &logs}),
+				&secrets.SecretsManagerConfig{Extra: extra}, &chain.Forks{}, nil)
+			require.NoError(t, err, "the fallback must never stop the node")
 
-	_, err = create("http://a,http://a")
-	require.Error(t, err)
-	_, err = create(5)
-	require.Error(t, err)
+			fallback := feed.(*priceFeed).fallback //nolint:forcetypeassert
+			if tt.endpoints == nil {
+				require.Nil(t, fallback)
+			} else {
+				require.Equal(t, tt.endpoints, fallback.(*poolPriceFeed).endpoints) //nolint:forcetypeassert
+			}
+
+			require.Contains(t, logs.String(), tt.logs)
+			require.NotContains(t, logs.String(), key)
+
+			if tt.logs == "" {
+				require.Empty(t, logs.String())
+			}
+		})
+	}
 }
 
 // newVotingOracle returns an oracle that is inside the voting window
@@ -485,6 +508,32 @@ func TestFailuresAreNotRetriedEveryBlock(t *testing.T) {
 		require.LessOrEqual(t, len(relayer.Calls), 37)
 	})
 
+	t.Run("votes without a receipt stop", func(t *testing.T) {
+		relayer := new(MockTxRelayer)
+		relayer.On("SendTransaction", mock.Anything, mock.Anything).
+			Return((*ethgo.Receipt)(nil), fmt.Errorf("%w 0x1", txrelayer.ErrReceiptTimeout))
+
+		feed := &slowFeed{release: make(chan struct{})}
+		close(feed.release)
+
+		oracle, ev, clock := newVotingOracle(t, feed, relayer)
+		run(oracle, ev, clock)
+		relayer.AssertNumberOfCalls(t, "SendTransaction", maxFailedVotes)
+	})
+
+	t.Run("a panic does not stop the node", func(t *testing.T) {
+		relayer := new(MockTxRelayer)
+		relayer.On("SendTransaction", mock.Anything, mock.Anything).Panic("storage closed")
+
+		feed := &slowFeed{release: make(chan struct{})}
+		close(feed.release)
+
+		oracle, ev, _ := newVotingOracle(t, feed, relayer)
+		attempt(t, oracle, ev)
+		require.Eventually(t, func() bool { return !oracle.voting.Load() }, time.Second, time.Millisecond)
+		require.False(t, oracle.canAttempt(testDay), "retried later, not at once")
+	})
+
 	t.Run("price set while fetching sends nothing", func(t *testing.T) {
 		relayer := new(MockTxRelayer)
 		feed := &slowFeed{release: make(chan struct{})}
@@ -607,6 +656,30 @@ func TestEndpointErrorsHideKeys(t *testing.T) {
 	_, err := pool.price(testDayStart)
 	require.ErrorContains(t, err, "127.0.0.1:1")
 	require.NotContains(t, err.Error(), "secret-key")
+}
+
+func TestEndpointAnswersAreNotLoggedAsReceived(t *testing.T) {
+	const key = "SECRETKEY123"
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"error":{"message":"bad key %s in %s\\n[ERROR] fake line %s"}}`,
+			key, r.URL.String(), strings.Repeat("x", 100_000))
+	}))
+	t.Cleanup(server.Close)
+
+	for _, suffix := range []string{"/v2/" + key, "/?apikey=" + key} {
+		pool := newPoolPriceFeed([]string{server.URL + suffix, server.URL + suffix})
+		pool.retryWait = time.Millisecond
+
+		_, err := pool.price(testDayStart)
+		require.ErrorContains(t, err, "bad key <hidden>")
+		require.NotContains(t, err.Error(), key)
+		require.NotContains(t, err.Error(), "\n[ERROR]")
+		require.Less(t, len(err.Error()), 1000)
+	}
+
+	text := safeErrorText("https://a/"+key+"%zz", errors.New("parse https://a/"+key+"%zz"))
+	require.NotContains(t, text, key)
 }
 
 // TestPoolPriceLive reads the real pool: BASE_LIVE_DAY=<days since epoch> go test -run Live -v ./price-oracle
