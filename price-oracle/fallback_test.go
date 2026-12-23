@@ -21,11 +21,13 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/umbracle/ethgo"
+	"github.com/umbracle/ethgo/contract"
 
 	"github.com/0xPolygon/polygon-edge/blockchain"
 	"github.com/0xPolygon/polygon-edge/chain"
 	"github.com/0xPolygon/polygon-edge/consensus/polybft/contractsapi"
 	"github.com/0xPolygon/polygon-edge/consensus/polybft/validator"
+	"github.com/0xPolygon/polygon-edge/contracts"
 	"github.com/0xPolygon/polygon-edge/secrets"
 	"github.com/0xPolygon/polygon-edge/types"
 )
@@ -90,7 +92,7 @@ func (f *fakeBase) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		n, _ := strconv.ParseUint(strings.Trim(string(req.Params[1]), `"`)[2:], 16, 64)
 		value, _ := new(big.Int).SetString(f.sqrtAt(f.time(n)), 10)
 
-		if strings.Contains(string(req.Params[0]), getLiquidity) {
+		if strings.Contains(string(req.Params[0]), getLiquiditySig) {
 			value, _ = new(big.Int).SetString(f.depth, 10)
 		}
 
@@ -256,7 +258,7 @@ func TestGetPrice(t *testing.T) {
 		limited   = `{"status":{"error_code":429,"error_message":"rate limit"}}`
 	)
 
-	early, afterNoPrice, late := uint64(40*60), uint64(67*60), uint64(127*60)
+	early, tooEarly, late := uint64(40*60), uint64(125*60), uint64(127*60)
 
 	tests := []struct {
 		name         string
@@ -271,16 +273,17 @@ func TestGetPrice(t *testing.T) {
 		{"CoinGecko price", 200, withPrice, early, 1, 0, 2260000, false},
 		{"CoinGecko price wins later too", 200, withPrice, late, 1, 0, 2260000, false},
 		{"no price, too early for the pool", 200, noPrice, early, 2270000, 1, 0, false},
-		{"no price, pool", 200, noPrice, afterNoPrice, 2270000, 1, 2270000, true},
-		{"null price, pool", 200, nullPrice, afterNoPrice, 2270000, 1, 2270000, true},
-		{"429 waits for CoinGecko", 429, limited, afterNoPrice, 2270000, 1, 0, false},
-		{"429 body with status 200 is an error, not a missing price", 200, limited, afterNoPrice, 2270000, 1, 0, false},
+		{"no price, still too early", 200, noPrice, tooEarly, 2270000, 1, 0, false},
+		{"no price, pool", 200, noPrice, late, 2270000, 1, 2270000, true},
+		{"null price, pool", 200, nullPrice, late, 2270000, 1, 2270000, true},
+		{"429 waits for CoinGecko", 429, limited, tooEarly, 2270000, 1, 0, false},
+		{"429 body with status 200 is an error", 200, limited, tooEarly, 2270000, 1, 0, false},
 		{"error with a price body is not trusted", 500, withPrice, early, 1, 1, 0, false},
 		{"long outage, pool", 503, "", late, 2270000, 1, 2270000, true},
-		{"pool 20% off after a day", 200, noPrice, late, 2964000, 1, 0, true},
-		{"pool 20% off after 5 days", 200, noPrice, late, 2964000, 5, 2964000, true},
-		{"pool 50% off after a long gap", 200, noPrice, late, 3705000, 30, 3705000, true},
-		{"pool 60% off after a long gap", 200, noPrice, late, 3952000, 30, 0, true},
+		{"pool 15% off after a day", 200, noPrice, late, 2840000, 1, 0, true},
+		{"pool 15% off after 5 days", 200, noPrice, late, 2840000, 5, 2840000, true},
+		{"pool 25% off after a long gap", 200, noPrice, late, 3087000, 30, 3087000, true},
+		{"pool 26% off after a long gap", 200, noPrice, late, 3113000, 30, 0, true},
 		{"pool zero", 200, noPrice, late, 0, 30, 0, true},
 	}
 
@@ -296,12 +299,14 @@ func TestGetPrice(t *testing.T) {
 			coinGeckoURL = server.URL
 
 			pool := &fakeFallback{value: tt.pool}
+			state := new(MockState)
+			state.On("lastPrice", testDay).Return(big.NewInt(2470000), tt.age, nil)
+			state.On("votes", testDay).Return([]priceVote{}, big.NewInt(100), nil)
+
 			feed := &priceFeed{
 				forks:    &chain.Forks{chain.PriceOracleFix: chain.NewFork(0)},
 				fallback: pool,
-				lastPrice: func(*types.Header) (*big.Int, uint64, error) {
-					return big.NewInt(2470000), tt.age, nil
-				},
+				state:    func() (PriceOracleState, error) { return state, nil },
 			}
 
 			price, err := feed.GetPrice(&types.Header{Number: 1, Timestamp: testDayStart + tt.secondsInDay})
@@ -466,6 +471,35 @@ func TestFailuresAreNotRetriedEveryBlock(t *testing.T) {
 		require.True(t, oracle.canAttempt(testDay+1), "the next day starts clean")
 	})
 
+	t.Run("failures without a transaction do not use up the day", func(t *testing.T) {
+		relayer := new(MockTxRelayer)
+		relayer.On("SendTransaction", mock.Anything, mock.Anything).
+			Return((*ethgo.Receipt)(nil), errors.New("insufficient funds"))
+
+		feed := &slowFeed{release: make(chan struct{})}
+		close(feed.release)
+
+		oracle, ev, clock := newVotingOracle(t, feed, relayer)
+		run(oracle, ev, clock)
+		require.Greater(t, len(relayer.Calls), 30)
+		require.LessOrEqual(t, len(relayer.Calls), 37)
+	})
+
+	t.Run("price set while fetching sends nothing", func(t *testing.T) {
+		relayer := new(MockTxRelayer)
+		feed := &slowFeed{release: make(chan struct{})}
+		close(feed.release)
+
+		oracle, ev, _ := newVotingOracle(t, feed, relayer)
+		state, provider := new(MockState), new(MockStateProvider)
+		state.On("shouldVote", mock.Anything).Return(false, "PRICE_ALREADY_SET", nil)
+		provider.On("GetPriceOracleState", mock.Anything, mock.Anything).Return(state, nil)
+		oracle.stateProvider = provider
+
+		require.ErrorIs(t, oracle.executeVote(ev.NewChain[0]), errVoteNotNeeded)
+		relayer.AssertNotCalled(t, "SendTransaction", mock.Anything, mock.Anything)
+	})
+
 	t.Run("successful vote is sent once", func(t *testing.T) {
 		relayer := new(MockTxRelayer)
 		feed := &slowFeed{release: make(chan struct{})}
@@ -482,6 +516,97 @@ func TestFailuresAreNotRetriedEveryBlock(t *testing.T) {
 		run(oracle, ev, clock)
 		relayer.AssertNumberOfCalls(t, "SendTransaction", 1)
 	})
+}
+
+func TestSplitsVotes(t *testing.T) {
+	vote := func(price, power int64) priceVote {
+		return priceVote{price: big.NewInt(price), power: big.NewInt(power)}
+	}
+
+	tests := []struct {
+		name  string
+		votes []priceVote
+		split bool
+	}{
+		{"no votes", nil, false},
+		{"same price", []priceVote{vote(2320000, 400)}, false},
+		{"0.75% away", []priceVote{vote(2302600, 400)}, false},
+		{"CoinGecko voters 1.4% away", []priceVote{vote(2287032, 200), vote(2287032, 200)}, true},
+		{"a tiny voter cannot stop the fallback", []priceVote{vote(1, 99)}, false},
+		{"a former validator does not count", []priceVote{vote(1, 0)}, false},
+		{"most of the power agrees", []priceVote{vote(1, 150), vote(2320000, 151)}, false},
+		{"most of the power differs", []priceVote{vote(1, 151), vote(2320000, 150)}, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.split, splitsVotes(big.NewInt(2319976), tt.votes, big.NewInt(1000)))
+		})
+	}
+}
+
+func TestFallbackDoesNotSplitVotes(t *testing.T) {
+	// CoinGecko published late: others already voted for its price while the pool was being read
+	state := new(MockState)
+	state.On("lastPrice", testDay).Return(big.NewInt(2332445), uint64(1), nil)
+	state.On("votes", testDay).Return([]priceVote{{price: big.NewInt(2287032), power: big.NewInt(600)}},
+		big.NewInt(1000), nil)
+
+	feed := &priceFeed{
+		fallback: &fakeFallback{value: 2319976},
+		state:    func() (PriceOracleState, error) { return state, nil },
+	}
+
+	price, err := feed.fallbackPrice(&types.Header{Timestamp: testDayStart + 8000})
+	require.ErrorContains(t, err, "already voted")
+	require.Nil(t, price)
+}
+
+// callProvider answers contract calls by selector
+type callProvider map[string]string
+
+func (c callProvider) Call(_ ethgo.Address, input []byte, _ *contract.CallOpts) ([]byte, error) {
+	answer, ok := c[hex.EncodeToString(input[:4])]
+	if !ok {
+		return nil, fmt.Errorf("unexpected call %x", input)
+	}
+
+	return hex.DecodeString(answer)
+}
+
+func (c callProvider) Txn(ethgo.Address, ethgo.Key, []byte) (contract.Txn, error) {
+	return nil, errors.New("not supported")
+}
+
+func TestStateReadsVotes(t *testing.T) {
+	// getVotesForDay(20810) of the devnet
+	const devnetVotes = "000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000040000000000000000000000003c7c505cd3228c0587ba32207c53ba919044c005000000000000000000000000000000000000000000000000000000000022afa1000000000000000000000000548652d62c73f9e436deda6b3fc7a80651633678000000000000000000000000000000000000000000000000000000000022afa10000000000000000000000008ae5a17ab6d803ff46ec84e35f2997186a109dd3000000000000000000000000000000000000000000000000000000000022afa1000000000000000000000000ab146a1b302d3e3cb8092e6b0c38ee00f9518957000000000000000000000000000000000000000000000000000000000022afa1"
+
+	provider := callProvider{
+		hex.EncodeToString(contractsapi.PriceOracle.Abi.Methods["getVotesForDay"].ID()):     devnetVotes,
+		hex.EncodeToString(contractsapi.HydraChain.Abi.Methods["getTotalVotingPower"].ID()): fmt.Sprintf("%064x", 610),
+		hex.EncodeToString(contractsapi.HydraChain.Abi.Methods["getValidatorPower"].ID()):   fmt.Sprintf("%064x", 122),
+	}
+	state := newPriceOracleState(nil, contracts.PriceOracleContract, provider, validator.NewTestValidator(t, "X", 1).Account)
+
+	votes, total, err := state.votes(testDay)
+	require.NoError(t, err)
+	require.Equal(t, int64(610), total.Int64())
+	require.Len(t, votes, 4)
+
+	for _, vote := range votes {
+		require.Equal(t, int64(2273185), vote.price.Int64())
+		require.Equal(t, int64(122), vote.power.Int64())
+	}
+}
+
+func TestEndpointErrorsHideKeys(t *testing.T) {
+	pool := newPoolPriceFeed([]string{"http://127.0.0.1:1/v2/secret-key", "http://127.0.0.1:1/v3/secret-key"})
+	pool.retryWait = time.Millisecond
+
+	_, err := pool.price(testDayStart)
+	require.ErrorContains(t, err, "127.0.0.1:1")
+	require.NotContains(t, err.Error(), "secret-key")
 }
 
 // TestPoolPriceLive reads the real pool: BASE_LIVE_DAY=<days since epoch> go test -run Live -v ./price-oracle

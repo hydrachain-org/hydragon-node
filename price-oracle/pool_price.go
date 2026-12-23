@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"math/rand"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,10 +26,10 @@ import (
 // times are derived from the hash of the Base block at 00:00 UTC, so every validator reads the same
 // moments, but nobody knows them while the price could still be manipulated.
 const (
-	poolStateView = "0xa3c0c9b65bad0b08107aa264b0f3db444b867a71"
-	poolID        = "5c4aab526d3d1c138034d03e23413aca77de0bbb23898afe2d1f68e90e744fb3"
-	getSlot0Sig   = "c815641c" // getSlot0(bytes32)
-	getLiquidity  = "fa6793d5" // getLiquidity(bytes32)
+	poolStateView   = "0xa3c0c9b65bad0b08107aa264b0f3db444b867a71"
+	poolID          = "5c4aab526d3d1c138034d03e23413aca77de0bbb23898afe2d1f68e90e744fb3"
+	getSlot0Sig     = "c815641c" // getSlot0(bytes32)
+	getLiquiditySig = "fa6793d5" // getLiquidity(bytes32)
 
 	poolSamples = 9
 	// endpoints that must independently return the same price
@@ -50,7 +51,8 @@ var defaultBaseRPCs = []string{
 	"https://mainnet.base.org",
 	"https://base-rpc.publicnode.com",
 	"https://base.drpc.org",
-	"https://base-mainnet.public.blastapi.io",
+	"https://base-public.nodies.app",
+	"https://gateway.tenderly.co/public/base",
 }
 
 type poolPriceFeed struct {
@@ -69,13 +71,12 @@ func newPoolPriceFeed(endpoints []string) *poolPriceFeed {
 
 // price returns the USD price (8 decimals) for the UTC day starting at dayStart
 func (p *poolPriceFeed) price(dayStart uint64) (*big.Int, error) {
-	var (
-		prices []*big.Int
-		errs   []error
-	)
+	var errs []error
+
+	prices := make([]*big.Int, 0, len(p.endpoints))
 
 	// a random order spreads the load of all validators over the public endpoints
-	for _, i := range rand.Perm(len(p.endpoints)) { //nolint:gosec
+	for _, i := range rand.Perm(len(p.endpoints)) {
 		price, err := p.priceFrom(p.endpoints[i], dayStart)
 		if err != nil {
 			errs = append(errs, err)
@@ -110,10 +111,20 @@ func (p *poolPriceFeed) priceFrom(endpoint string, dayStart uint64) (*big.Int, e
 
 	price, err := c.medianPrice(dayStart)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", endpoint, err)
+		return nil, fmt.Errorf("%s: %w", endpointHost(endpoint), err)
 	}
 
 	return price, nil
+}
+
+// endpointHost returns only the host, because the rest of the URL may contain an API key
+func endpointHost(endpoint string) string {
+	parsed, err := url.Parse(endpoint)
+	if err != nil {
+		return "invalid URL"
+	}
+
+	return parsed.Host
 }
 
 type baseBlock struct {
@@ -159,15 +170,6 @@ func (c *baseClient) medianPrice(dayStart uint64) (*big.Int, error) {
 		return nil, err
 	}
 
-	depth, err := c.depth(midnight.number)
-	if err != nil {
-		return nil, err
-	}
-
-	if depth.Cmp(big.NewInt(minPoolDepthUSDC)) < 0 {
-		return nil, fmt.Errorf("pool is too thin: %s", depth)
-	}
-
 	prices := make([]*big.Int, 0, poolSamples)
 
 	for _, at := range sampleTimes(first, midnight.hash) {
@@ -179,6 +181,15 @@ func (c *baseClient) medianPrice(dayStart uint64) (*big.Int, error) {
 		sqrtPrice, err := c.poolCall(getSlot0Sig, block.number)
 		if err != nil {
 			return nil, err
+		}
+
+		liquidity, err := c.poolCall(getLiquiditySig, block.number)
+		if err != nil {
+			return nil, err
+		}
+
+		if depth := poolDepth(liquidity, sqrtPrice); depth.Cmp(big.NewInt(minPoolDepthUSDC)) < 0 {
+			return nil, fmt.Errorf("pool is too thin: %s", depth)
 		}
 
 		price := priceFromSqrt(sqrtPrice)
@@ -197,11 +208,11 @@ func (c *baseClient) medianPrice(dayStart uint64) (*big.Int, error) {
 // sampleTimes picks one moment in each of the poolSamples equal parts of the day starting at first
 func sampleTimes(first uint64, seed []byte) []uint64 {
 	slot := secondsInADay / poolSamples
-	times := make([]uint64, poolSamples)
+	times := make([]uint64, 0, poolSamples)
 
-	for i := range times {
-		offset := uint64(binary.BigEndian.Uint16(seed[i*2:])) % slot
-		times[i] = first + uint64(i)*slot + offset
+	for start := first; len(times) < poolSamples; start += slot {
+		offset := uint64(binary.BigEndian.Uint16(seed[len(times)*2:])) % slot
+		times = append(times, start+offset)
 	}
 
 	return times
@@ -303,21 +314,11 @@ func (c *baseClient) block(tag string) (baseBlock, error) {
 	return baseBlock{number: number, time: timestamp, hash: hash}, nil
 }
 
-// depth returns the in-range USDC depth of the pool: liquidity * sqrtPrice / 2^96
-func (c *baseClient) depth(block uint64) (*big.Int, error) {
-	liquidity, err := c.poolCall(getLiquidity, block)
-	if err != nil {
-		return nil, err
-	}
-
-	sqrtPrice, err := c.poolCall(getSlot0Sig, block)
-	if err != nil {
-		return nil, err
-	}
-
+// poolDepth returns the in-range USDC depth of the pool: liquidity * sqrtPrice / 2^96
+func poolDepth(liquidity, sqrtPrice *big.Int) *big.Int {
 	depth := new(big.Int).Mul(liquidity, sqrtPrice)
 
-	return depth.Rsh(depth, 96), nil
+	return depth.Rsh(depth, 96)
 }
 
 // poolCall returns the first word of a StateView answer for the pool
@@ -374,6 +375,12 @@ func (c *baseClient) callOnce(result interface{}, method string, params []interf
 
 	res, err := c.feed.client.Do(req)
 	if err != nil {
+		// *url.Error repeats the full URL
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			return urlErr.Err
+		}
+
 		return err
 	}
 	defer res.Body.Close()

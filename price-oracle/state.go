@@ -1,6 +1,7 @@
 package priceoracle
 
 import (
+	"errors"
 	"fmt"
 	"math/big"
 
@@ -21,6 +22,13 @@ type PriceOracleState interface {
 	) (shouldVote bool, falseReason string, err error)
 	// lastPrice returns the last accepted price and its age in days compared to the given day
 	lastPrice(dayNumber uint64) (price *big.Int, ageDays uint64, err error)
+	// votes returns the votes of the active validators for the given day and the total voting power
+	votes(dayNumber uint64) (votes []priceVote, totalPower *big.Int, err error)
+}
+
+type priceVote struct {
+	price *big.Int
+	power *big.Int
 }
 
 // maxPriceAgeDays limits how far back the day of the last accepted price is searched
@@ -30,6 +38,7 @@ type priceOracleState struct {
 	polybft.SystemState
 	priceOracleContract   *contract.Contract
 	aprCalculatorContract *contract.Contract
+	hydraChainContract    *contract.Contract
 }
 
 func newPriceOracleState(
@@ -49,6 +58,11 @@ func newPriceOracleState(
 	s.aprCalculatorContract = contract.NewContract(
 		ethgo.Address(contracts.APRCalculatorContract),
 		contractsapi.APRCalculator.Abi, contract.WithProvider(provider),
+	)
+
+	s.hydraChainContract = contract.NewContract(
+		ethgo.Address(contracts.HydraChainContract),
+		contractsapi.HydraChain.Abi, contract.WithProvider(provider),
 	)
 
 	return s
@@ -72,6 +86,43 @@ func (p priceOracleState) lastPrice(dayNumber uint64) (*big.Int, uint64, error) 
 	}
 
 	return price, maxPriceAgeDays, nil
+}
+
+func (p priceOracleState) votes(dayNumber uint64) ([]priceVote, *big.Int, error) {
+	totalPower, err := callUint(p.hydraChainContract, "getTotalVotingPower")
+	if err != nil {
+		return nil, nil, err
+	}
+
+	rawOutput, err := p.priceOracleContract.Call("getVotesForDay", ethgo.Latest, new(big.Int).SetUint64(dayNumber))
+	if err != nil {
+		return nil, nil, fmt.Errorf("getVotesForDay: %w", err)
+	}
+
+	rawVotes, ok := rawOutput["0"].([]map[string]interface{})
+	if !ok {
+		return nil, nil, errors.New("failed to decode getVotesForDay result")
+	}
+
+	votes := make([]priceVote, 0, len(rawVotes))
+
+	for _, raw := range rawVotes {
+		validator, isAddress := raw["validator"].(ethgo.Address)
+		price, isNumber := raw["price"].(*big.Int)
+
+		if !isAddress || !isNumber {
+			return nil, nil, errors.New("failed to decode a vote")
+		}
+
+		power, err := callUint(p.hydraChainContract, "getValidatorPower", validator)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		votes = append(votes, priceVote{price: price, power: power})
+	}
+
+	return votes, totalPower, nil
 }
 
 func callUint(c *contract.Contract, method string, args ...interface{}) (*big.Int, error) {

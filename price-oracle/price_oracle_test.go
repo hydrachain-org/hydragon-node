@@ -595,10 +595,12 @@ func TestExecuteVote(t *testing.T) {
 	mockTxRelayer := new(MockTxRelayer)
 	account := validator.NewTestValidator(t, "X", 1000).Account
 	priceOracle := &PriceOracle{
-		account:   account,
-		txRelayer: mockTxRelayer,
-		priceFeed: mockPriceFeed,
-		logger:    hclog.NewNullLogger(),
+		account:       account,
+		txRelayer:     mockTxRelayer,
+		priceFeed:     mockPriceFeed,
+		blockchain:    votingChain(),
+		stateProvider: votingState(),
+		logger:        hclog.NewNullLogger(),
 	}
 
 	header := &types.Header{Timestamp: 100000}
@@ -685,9 +687,11 @@ func TestExecuteVote_PriceFeedError(t *testing.T) {
 	mockPriceFeed := new(MockPriceFeed)
 	account := validator.NewTestValidator(t, "X", 1000).Account
 	priceOracle := &PriceOracle{
-		account:   account,
-		txRelayer: new(MockTxRelayer), // No need to mock TxRelayer for this test
-		priceFeed: mockPriceFeed,
+		account:       account,
+		txRelayer:     new(MockTxRelayer), // No need to mock TxRelayer for this test
+		priceFeed:     mockPriceFeed,
+		blockchain:    votingChain(),
+		stateProvider: votingState(),
 	}
 
 	// Mock the GetPrice to return an error
@@ -714,9 +718,11 @@ func TestExecuteVote_VoteError(t *testing.T) {
 	mockTxRelayer := new(MockTxRelayer)
 	account := validator.NewTestValidator(t, "X", 1000).Account
 	priceOracle := &PriceOracle{
-		account:   account,
-		txRelayer: mockTxRelayer,
-		priceFeed: mockPriceFeed,
+		account:       account,
+		txRelayer:     mockTxRelayer,
+		priceFeed:     mockPriceFeed,
+		blockchain:    votingChain(),
+		stateProvider: votingState(),
 	}
 
 	header := &types.Header{Timestamp: 100000}
@@ -742,4 +748,19 @@ func TestExecuteVote_VoteError(t *testing.T) {
 	// Assert that the mocks were called as expected
 	mockPriceFeed.AssertExpectations(t)
 	mockTxRelayer.AssertExpectations(t)
+}
+
+func votingChain() *MockBlockchainBackend {
+	backend := new(MockBlockchainBackend)
+	backend.On("CurrentHeader").Return(&types.Header{Timestamp: 100000})
+
+	return backend
+}
+
+func votingState() *MockStateProvider {
+	state, provider := new(MockState), new(MockStateProvider)
+	state.On("shouldVote", mock.Anything).Return(true, "", nil)
+	provider.On("GetPriceOracleState", mock.Anything, mock.Anything).Return(state, nil)
+
+	return provider
 }

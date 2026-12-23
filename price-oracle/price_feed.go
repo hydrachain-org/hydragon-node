@@ -36,13 +36,19 @@ const (
 
 	// The pool is used only after CoinGecko had time to publish the price of the day, because
 	// votes from different sources may not match. The delays count from the start of the voting.
-	noPriceFallbackDelay = uint64(30 * 60) // CoinGecko answers, but has no price for the day
-	errorFallbackDelay   = uint64(90 * 60) // CoinGecko does not answer
+	fallbackDelay = uint64(90 * 60)
 
 	// Allowed distance of the pool price from the last accepted price, in basis points
-	baseDeviationBps   = uint64(1500)
-	dailyDeviationBps  = uint64(200)
-	maxDeviationBps    = uint64(5000)
+	baseDeviationBps  = uint64(1000)
+	dailyDeviationBps = uint64(200)
+	maxDeviationBps   = uint64(2500)
+
+	// The contract groups votes that are within 1% of each other
+	voteGroupBps = uint64(100)
+	// Share of the total voting power that must have voted for another price to hold back a pool vote.
+	// A smaller share is ignored, so that one small validator cannot stop the fallback for all.
+	conflictPowerPercent = 10
+
 	baseRPCURLsDisable = "off"
 )
 
@@ -53,8 +59,8 @@ var (
 	errNoPrice = errors.New("CoinGecko has no price for the day")
 )
 
-// lastPriceFn returns the last price accepted by the chain and its age in days
-type lastPriceFn func(header *types.Header) (price *big.Int, ageDays uint64, err error)
+// stateFn returns the price oracle state at the current head
+type stateFn func() (PriceOracleState, error)
 
 // fallbackPriceFeed returns the USD price (8 decimals) for the UTC day starting at dayStart
 type fallbackPriceFeed interface {
@@ -65,20 +71,20 @@ type priceFeed struct {
 	coinGeckoAPIKey string
 	forks           *chain.Forks
 	fallback        fallbackPriceFeed
-	lastPrice       lastPriceFn
+	state           stateFn
 }
 
 func NewPriceFeed(
 	secretsManagerConfig *secrets.SecretsManagerConfig,
 	forks *chain.Forks,
-	lastPrice lastPriceFn,
+	state stateFn,
 ) (PriceFeed, error) {
 	apiKey, ok := secretsManagerConfig.Extra[secrets.CoinGeckoAPIKey].(string)
 	if !ok {
 		return nil, fmt.Errorf(secrets.CoinGeckoAPIKey + " is not a string")
 	}
 
-	feed := &priceFeed{coinGeckoAPIKey: apiKey, forks: forks, lastPrice: lastPrice}
+	feed := &priceFeed{coinGeckoAPIKey: apiKey, forks: forks, state: state}
 
 	endpoints := defaultBaseRPCs
 
@@ -134,7 +140,7 @@ func (p *priceFeed) GetPrice(header *types.Header) (*big.Int, error) {
 	}
 
 	// before the fork the votes are for the price of the previous day, which the fallback does not provide
-	if p.fallback == nil || !isPriceOracleFixed || !fallbackAllowed(header.Timestamp, err) {
+	if p.fallback == nil || !isPriceOracleFixed || !fallbackAllowed(header.Timestamp) {
 		return nil, err
 	}
 
@@ -147,18 +153,21 @@ func (p *priceFeed) GetPrice(header *types.Header) (*big.Int, error) {
 }
 
 // fallbackAllowed checks if CoinGecko had enough time to provide a price
-func fallbackAllowed(timestamp uint64, coinGeckoErr error) bool {
-	delay := errorFallbackDelay
-	if errors.Is(coinGeckoErr, errNoPrice) {
-		delay = noPriceFallbackDelay
-	}
-
-	return timestamp%secondsInADay >= dailyVotingStartTime+delay
+func fallbackAllowed(timestamp uint64) bool {
+	return timestamp%secondsInADay >= dailyVotingStartTime+fallbackDelay
 }
 
 // fallbackPrice returns the pool price, if it is plausible compared to the last accepted price
+// and does not split the votes of the day
 func (p *priceFeed) fallbackPrice(header *types.Header) (*big.Int, error) {
-	last, ageDays, err := p.lastPrice(header)
+	day := calcDayNumber(header.Timestamp)
+
+	state, err := p.state()
+	if err != nil {
+		return nil, fmt.Errorf("get state: %w", err)
+	}
+
+	last, ageDays, err := state.lastPrice(day)
 	if err != nil {
 		return nil, fmt.Errorf("get last accepted price: %w", err)
 	}
@@ -167,7 +176,7 @@ func (p *priceFeed) fallbackPrice(header *types.Header) (*big.Int, error) {
 		return nil, errors.New("no accepted price to compare with")
 	}
 
-	price, err := p.fallback.price(header.Timestamp - header.Timestamp%secondsInADay)
+	price, err := p.fallback.price(day * secondsInADay)
 	if err != nil {
 		return nil, err
 	}
@@ -181,7 +190,40 @@ func (p *priceFeed) fallbackPrice(header *types.Header) (*big.Int, error) {
 		return nil, fmt.Errorf("pool price %s is too far from the last accepted price %s", price, last)
 	}
 
+	// votes cannot be changed: read the newest ones, reading the pool takes some time
+	if state, err = p.state(); err != nil {
+		return nil, fmt.Errorf("get state: %w", err)
+	}
+
+	votes, totalPower, err := state.votes(day)
+	if err != nil {
+		return nil, fmt.Errorf("get votes: %w", err)
+	}
+
+	if splitsVotes(price, votes, totalPower) {
+		return nil, fmt.Errorf("pool price %s differs from the prices already voted", price)
+	}
+
 	return price, nil
+}
+
+// splitsVotes checks if a significant part of the voting power has voted for a price that the
+// contract cannot group with the given one, and it is more than the power that agrees with it
+func splitsVotes(price *big.Int, votes []priceVote, totalPower *big.Int) bool {
+	agree, differ := new(big.Int), new(big.Int)
+
+	for _, vote := range votes {
+		if withinBps(price, vote.price, voteGroupBps) {
+			agree.Add(agree, vote.power)
+		} else {
+			differ.Add(differ, vote.power)
+		}
+	}
+
+	share := new(big.Int).Mul(differ, big.NewInt(100))
+	limit := new(big.Int).Mul(totalPower, big.NewInt(conflictPowerPercent))
+
+	return differ.Cmp(agree) > 0 && share.Cmp(limit) >= 0
 }
 
 func (p *priceFeed) coinGeckoPrice(isPriceOracleFixed bool) (*big.Int, error) {

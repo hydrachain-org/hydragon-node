@@ -89,8 +89,12 @@ const (
 	maxFailedVotes = 3
 )
 
-// errVoteFailed marks failures that happened after the price was fetched, so they may have cost gas
-var errVoteFailed = errors.New("vote: failed")
+var (
+	// errVoteReverted marks a vote transaction that was included in a block, but did not succeed
+	errVoteReverted = errors.New("vote transaction failed")
+	// errVoteNotNeeded means that the vote became unnecessary while the price was being fetched
+	errVoteNotNeeded = errors.New("vote is not needed any more")
+)
 
 func NewPriceOracle(
 	logger hclog.Logger,
@@ -122,16 +126,11 @@ func NewPriceOracle(
 
 	stateProvider := NewPriceOracleStateProvider(blockchainBackend)
 
-	lastPrice := func(header *types.Header) (*big.Int, uint64, error) {
-		state, err := stateProvider.GetPriceOracleState(header, account)
-		if err != nil {
-			return nil, 0, err
-		}
-
-		return state.lastPrice(calcDayNumber(header.Timestamp))
+	headState := func() (PriceOracleState, error) {
+		return stateProvider.GetPriceOracleState(blockchainBackend.CurrentHeader(), account)
 	}
 
-	priceFeed, err := NewPriceFeed(secretsManagerConfig, forks, lastPrice)
+	priceFeed, err := NewPriceFeed(secretsManagerConfig, forks, headState)
 	if err != nil {
 		return nil, err
 	}
@@ -216,7 +215,14 @@ func (p *PriceOracle) startVote(header *types.Header) {
 	go func() {
 		defer p.voting.Store(false)
 
-		if err := p.executeVote(header); err != nil {
+		err := p.executeVote(header)
+		if errors.Is(err, errVoteNotNeeded) {
+			p.logger.Info("vote skipped", "reason", err)
+
+			return
+		}
+
+		if err != nil {
 			p.logger.Error("failed to execute vote", "err", err, "retry in", retryDelay)
 			p.registerFailure(calcDayNumber(header.Timestamp), err)
 
@@ -233,7 +239,7 @@ func (p *PriceOracle) registerFailure(day uint64, err error) {
 
 	p.nextAttempt = timeNow().Add(retryDelay)
 
-	if errors.Is(err, errVoteFailed) {
+	if errors.Is(err, errVoteReverted) {
 		if p.failedVotesDay != day {
 			p.failedVotesDay, p.failedVotes = day, 0
 		}
@@ -344,12 +350,37 @@ func (p *PriceOracle) executeVote(header *types.Header) error {
 		return fmt.Errorf("get price: %w", err)
 	}
 
+	// the price may have been set while it was being fetched, then the vote would only cost gas
+	if err := p.checkVoteStillNeeded(); err != nil {
+		return err
+	}
+
 	err = p.vote(price)
 	if err != nil {
-		return fmt.Errorf("%w %w", errVoteFailed, err)
+		return fmt.Errorf("vote: failed %w", err)
 	}
 
 	p.markExecuted(calcDayNumber(header.Timestamp))
+
+	return nil
+}
+
+func (p *PriceOracle) checkVoteStillNeeded() error {
+	head := p.blockchain.CurrentHeader()
+
+	state, err := p.stateProvider.GetPriceOracleState(head, p.account)
+	if err != nil {
+		return fmt.Errorf("get system state: %w", err)
+	}
+
+	needed, reason, err := state.shouldVote(calcDayNumber(head.Timestamp))
+	if err != nil {
+		return err
+	}
+
+	if !needed {
+		return fmt.Errorf("%w: %s", errVoteNotNeeded, reason)
+	}
 
 	return nil
 }
@@ -377,7 +408,7 @@ func (p *PriceOracle) vote(price *big.Int) error {
 	}
 
 	if receipt.Status != uint64(types.ReceiptSuccess) {
-		return errors.New("vote transaction failed")
+		return errVoteReverted
 	}
 
 	result := &voteResult{}
